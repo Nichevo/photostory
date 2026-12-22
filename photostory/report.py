@@ -2,12 +2,13 @@
 import io
 import math
 import os
-from datetime import date, datetime
+from datetime import datetime
 
-from reportlab.lib.colors import Color, HexColor
+from reportlab.lib.colors import HexColor
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
@@ -40,6 +41,56 @@ def _fonts():
             except Exception:
                 continue
     return "Helvetica", "Helvetica-Bold"
+
+
+# Arial has no Chinese, Japanese or Korean characters, so those are drawn with one of these: (regular, bold).
+_EXTRA_FONTS = [
+    ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc"),
+    ("C:/Windows/Fonts/simsun.ttc", "C:/Windows/Fonts/simhei.ttf"),
+    ("C:/Windows/Fonts/malgun.ttf", "C:/Windows/Fonts/malgunbd.ttf"),
+    ("C:/Windows/Fonts/YuGothR.ttc", "C:/Windows/Fonts/YuGothB.ttc"),
+    ("C:/Windows/Fonts/LeelawUI.ttf", "C:/Windows/Fonts/LeelaUIb.ttf"),  # Thai
+    ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf",) * 2,
+    ("/System/Library/Fonts/STHeiti Light.ttc", "/System/Library/Fonts/STHeiti Medium.ttc"),
+    ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",) * 2,
+    ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",) * 2,
+]
+
+
+def _extra_fonts():
+    """[(regular, bold)] names of the installed fonts to use for characters the main font lacks."""
+    out = []
+    for n, (reg, bold) in enumerate(_EXTRA_FONTS):
+        if os.path.exists(reg):
+            try:
+                pdfmetrics.registerFont(TTFont(f"PSX{n}", reg))
+                heavy = f"PSX{n}"
+                if bold != reg and os.path.exists(bold):
+                    pdfmetrics.registerFont(TTFont(f"PSX{n}-Bold", bold))
+                    heavy += "-Bold"
+                out.append((f"PSX{n}", heavy))
+            except Exception:
+                continue
+    if not out:
+        # A last resort: named in the PDF but not included in it, so the reader's PDF viewer supplies it.
+        pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+        out.append(("STSong-Light", "STSong-Light"))
+    return out
+
+
+def _has(font, ch):
+    """Can this font draw this character?"""
+    face = pdfmetrics.getFont(font).face
+    glyphs = getattr(face, "charToGlyph", None)
+    if glyphs is not None:
+        return ord(ch) in glyphs
+    if font == "STSong-Light":
+        return 0x2E80 <= ord(ch) <= 0x9FFF or 0xFF00 <= ord(ch) <= 0xFFEF
+    try:
+        ch.encode("cp1252")
+        return True
+    except UnicodeEncodeError:
+        return False
 
 
 def fmt_day(d):
@@ -78,6 +129,10 @@ def _place(trip, p):
     return ""
 
 
+def count(n, thing):
+    return f"{n} {thing}" + ("" if n == 1 else "s")
+
+
 def _nights(n):
     return "day trip" if n == 0 else f"{n} night" + ("" if n == 1 else "s")
 
@@ -90,37 +145,78 @@ class Report:
         self.c.setTitle(project.get("title") or "Travel together")
         self.c.setAuthor(" & ".join(project.get("people") or []))
         self.font, self.bold = _fonts()
+        self.extra = None  # looked up when first needed: large font files
+        self.font_for = {}
         self.page = 0
+        photos = [p for t in self.trips for p in t["photos"]]
+        self.sources = (["from Google Maps Timeline"] if any(p.get("loc_src") == "timeline" for p in photos) else []) + (
+            ["from photo file names"] if any(p.get("time_src") == "name" for p in photos) else []) + (
+            ["entered by hand"] if any(trips.typed_place(t) for t in self.trips) else [])
 
     # --- small drawing helpers -------------------------------------------------------------------
+    def runs(self, s, bold=False):
+        """Split text into [(font, text)] so each character is in a font that has it. Characters no
+        installed font has (e.g. emoji) are left out rather than printed as empty boxes."""
+        out = []
+        for ch in s:
+            key = (ch, bold)
+            if key not in self.font_for:
+                main = self.bold if bold else self.font
+                if _has(main, ch):
+                    self.font_for[key] = main
+                else:
+                    if self.extra is None:
+                        self.extra = _extra_fonts()
+                    self.font_for[key] = next((f[bold] for f in self.extra if _has(f[bold], ch)), None)
+            font = self.font_for[key]
+            if font is None:
+                continue
+            if out and out[-1][0] == font:
+                out[-1][1] += ch
+            else:
+                out.append([font, ch])
+        return out
+
+    def width(self, s, size, bold=False):
+        return sum(pdfmetrics.stringWidth(t, f, size) for f, t in self.runs(s, bold))
+
     def text(self, x, y, s, size=10, bold=False, color=INK, align="left"):
         c = self.c
         c.setFillColor(color)
-        c.setFont(self.bold if bold else self.font, size)
-        {"left": c.drawString, "right": c.drawRightString, "center": c.drawCentredString}[align](x, y, s)
+        if align != "left":
+            x -= self.width(s, size, bold) / (1 if align == "right" else 2)
+        for font, t in self.runs(s, bold):
+            c.setFont(font, size)
+            c.drawString(x, y, t)
+            x += pdfmetrics.stringWidth(t, font, size)
 
     def fit(self, s, size, width, bold=False):
         """Shorten s with an ellipsis until it fits in width."""
-        f = self.bold if bold else self.font
-        if pdfmetrics.stringWidth(s, f, size) <= width:
+        if self.width(s, size, bold) <= width:
             return s
-        while s and pdfmetrics.stringWidth(s + "…", f, size) > width:
+        while s and self.width(s + "…", size, bold) > width:
             s = s[:-1]
         return s + "…"
 
     def wrap(self, s, size, width, bold=False):
-        f = self.bold if bold else self.font
         lines = []
         for para in s.splitlines() or [""]:
             line = ""
             for word in para.split():
                 trial = (line + " " + word).strip()
-                if pdfmetrics.stringWidth(trial, f, size) <= width:
+                if self.width(trial, size, bold) <= width:
                     line = trial
-                else:
-                    if line:
-                        lines.append(line)
-                    line = word
+                    continue
+                if line:
+                    lines.append(line)
+                # Chinese and Japanese have no spaces, so a "word" can be longer than the line.
+                while len(word) > 1 and self.width(word, size, bold) > width:
+                    n = 1
+                    while self.width(word[:n + 1], size, bold) <= width:
+                        n += 1
+                    lines.append(word[:n])
+                    word = word[n:]
+                line = word
             lines.append(line)
         return lines
 
@@ -149,13 +245,17 @@ class Report:
         c.setFillColor(color)
         c.drawPath(path, stroke=0, fill=1)
 
+    def marked(self):
+        return f" Any {' or '.join(self.sources)} are marked." if self.sources else ""
+
     def footer(self):
         self.page += 1
         self.c.setStrokeColor(RULE)
         self.c.line(M, 30, PAGE_W - M, 30)
-        self.text(M, 18, "Dates and places are taken from the metadata (EXIF) stored in the original photo files"
-                  + (", and Google Maps Timeline for photos without a location." if self.p.get("timeline_used") else "."),
-                  7, color=MUTED)
+        note = "Dates and places are taken from the metadata (EXIF) stored in the original photo files"
+        note += "." + self.marked()
+        for k, line in enumerate(self.wrap(note, 7, PAGE_W - 2 * M - 50)[:2]):
+            self.text(M, 18 - 9 * k, line, 7, color=MUTED)
         self.text(PAGE_W - M, 18, f"Page {self.page}", 7, color=MUTED, align="right")
         self.c.showPage()
 
@@ -174,13 +274,19 @@ class Report:
         people = p.get("people") or []
         title = p.get("title") or ("Travelling together: " + " & ".join(people) if people else "Travelling together")
         y = PAGE_H - M - 20
-        self.text(M, y, title, 22, bold=True)
-        y -= 22
+        size = next((s for s in (22, 20, 18, 16) if self.width(title, s, True) <= PAGE_W - 2 * M), 16)
+        lines = self.wrap(title, size, PAGE_W - 2 * M, bold=True)
+        if len(lines) > 2:
+            lines = [lines[0], self.fit(" ".join(lines[1:]), size, PAGE_W - 2 * M, bold=True)]
+        for k, line in enumerate(lines):
+            y -= size * 1.25 if k else 0
+            self.text(M, y, line, size, bold=True)
+        y -= size
         starts = [_d(t["start"]).date() for t in self.trips]
         ends = [_d(t["end"]).date() for t in self.trips]
         if self.trips:
             nights = sum(t["nights"] for t in self.trips)
-            sub = (f"{len(self.trips)} trips, {nights} nights away together, "
+            sub = (f"{count(len(self.trips), 'trip')}, {count(nights, 'night')} away together, "
                    f"{fmt_range(min(starts), max(ends))}")
         else:
             sub = "No trips selected"
@@ -249,7 +355,8 @@ class Report:
         note = p.get("cover_note") or (
             "Each following page shows one trip: a map of the places we visited, the dates, and a few of the "
             "photos we took together. Trips were found from the date, time and GPS location recorded "
-            "automatically by our phones and cameras in each photo.")
+            "automatically by our phones and cameras in each photo."
+            + self.marked().replace("Any", "Any dates or places"))
         for line in self.wrap(note, 9, PAGE_W - 2 * M):
             if y < 50:
                 break
@@ -296,27 +403,15 @@ class Report:
         self.text(M, y, self.fit(t.get("title", ""), 18, PAGE_W - 2 * M, bold=True), 18, bold=True)
         y -= 17
         self.text(M, y, f"{fmt_day(a.date())} – {fmt_day(b.date())}  ·  {_nights(t['nights'])}  ·  "
-                        f"{t['photo_count']} photos taken", 10, color=MUTED)
+                        f"{count(t['photo_count'], 'photo')} taken", 10, color=MUTED)
         y -= 12
 
-        ev = events(t)[:4]
-        if ev:
-            bh = 10 + 15 * len(ev)
-            self.c.setFillColor(TINT)
-            self.c.roundRect(M, y - bh, PAGE_W - 2 * M, bh, 4, stroke=0, fill=1)
-            ly = y - 15
-            for ph, label in ev:
-                self.star(M + 12, ly + 3.5, 5, ACCENT)
-                self.text(M + 24, ly, self.fit(label, 10.5, 260, bold=True), 10.5, bold=True, color=ACCENT)
-                when = _d(ph["time"])
-                where = _place(t, ph)
-                self.text(M + 290, ly, self.fit(f"{fmt_day(when.date())}, {when.strftime('%H:%M')}"
-                                               + (f"  ·  {where}" if where else ""), 9, PAGE_W - 2 * M - 300), 9)
-                ly -= 15
-            y -= bh + 8
+        # What doesn't fit here (many highlights or places, a long story) carries on over the page.
+        ev = events(t)
+        y = self.highlight_box(t, ev[:4], y)
+        more_events = ev[4:]
 
         # Map, with stops numbered in the order first visited
-        stops = t["stops"]
         num = stop_numbers(t)
         order = sorted(num, key=lambda i: num[i])
         if order:
@@ -324,11 +419,72 @@ class Report:
             self.image(img, M, y - TRIP_MAP_BOX[1], *TRIP_MAP_BOX, quality=90)
             y -= TRIP_MAP_BOX[1] + 16
 
-        # Itinerary: the numbered stops, biggest few if there are many
-        shown = [i for i in order if stops[i]["count"] >= 2 or len(stops) <= 6][:8]
+        # Itinerary: the places, numbered as on the map
+        y = self.itinerary(t, order[:8], num, y) - 4
+        more_stops = order[8:]
+
+        by_path = {p["path"]: p for p in t["photos"]}
+        sel = [by_path[s] for s in t.get("selected", []) if s in by_path]
+        first, rest = sel[:4], sel[4:]
+
+        # The story: as much as leaves a good space for the photos, and at least 8 lines
+        lines = self.wrap(t["notes"].strip(), 9, PAGE_W - 2 * M) if (t.get("notes") or "").strip() else []
+        fits = max(8, int((y - 44 - (300 if first else 14)) / 12))
+        y, lines = self.lines(lines, fits, y)
+        if more_stops or more_events or lines:
+            self.text(PAGE_W - M, y, "Continued on the next page", 8, color=MUTED, align="right")
+            y -= 10
+
+        # Photos: four on the trip's page, then more pages of six if more were chosen
+        if first:
+            self.photo_grid(first, t, M, 44, PAGE_W - 2 * M, y - 44)
+        self.footer()
+        while rest or lines or more_stops or more_events:
+            y = PAGE_H - M - 6
+            self.text(M, y, f"TRIP {n} (CONTINUED)", 9, bold=True, color=ACCENT)
+            y -= 20
+            self.text(M, y, self.fit(t.get("title", ""), 14, PAGE_W - 2 * M, bold=True), 14, bold=True)
+            y -= 16
+            if more_events:
+                y = self.highlight_box(t, more_events[:20], y)
+                more_events = more_events[20:]
+            if more_stops and y > 120:
+                room = 2 * int((y - 60) / 14)
+                y = self.itinerary(t, more_stops[:room], num, y - 6) - 4
+                more_stops = more_stops[room:]
+            if lines and y > 120:
+                y, lines = self.lines(lines, int((y - 60) / 12), y - 6)
+            left = y - 44
+            fit = 6 if left >= 540 else 4 if left >= 360 else 2 if left >= 180 else 0
+            if rest and fit and not (lines or more_stops or more_events):
+                self.photo_grid(rest[:fit], t, M, 44, PAGE_W - 2 * M, left, cols=2)
+                rest = rest[fit:]
+            self.footer()
+        self.closeup_pages(n, t)
+
+    def highlight_box(self, t, ev, y):
+        """A tinted box of highlights with its top at y. Returns y below it."""
+        if not ev:
+            return y
+        bh = 10 + 15 * len(ev)
+        self.c.setFillColor(TINT)
+        self.c.roundRect(M, y - bh, PAGE_W - 2 * M, bh, 4, stroke=0, fill=1)
+        ly = y - 15
+        for ph, label in ev:
+            self.star(M + 12, ly + 3.5, 5, ACCENT)
+            self.text(M + 24, ly, self.fit(label, 10.5, 260, bold=True), 10.5, bold=True, color=ACCENT)
+            when = _d(ph["time"])
+            where = _place(t, ph)
+            self.text(M + 290, ly, self.fit(f"{fmt_day(when.date())}, {when.strftime('%H:%M')}"
+                                           + (f"  ·  {where}" if where else ""), 9, PAGE_W - 2 * M - 300), 9)
+            ly -= 15
+        return y - bh - 8
+
+    def itinerary(self, t, which, num, y):
+        """Places in two columns, numbered as on the map, with dates and nights. Returns y below them."""
         col_w = (PAGE_W - 2 * M) / 2
-        for k, i in enumerate(shown):
-            s = stops[i]
+        for k, i in enumerate(which):
+            s = t["stops"][i]
             cx = M + (k % 2) * col_w
             cy = y - (k // 2) * 14
             label = geo.place_label(s.get("place") or {}) or f"{s['lat']:.3f}, {s['lon']:.3f}"
@@ -336,34 +492,17 @@ class Report:
             extra = f" · {_nights(s['nights'])}" if s.get("nights") else ""
             self.text(cx, cy, str(num[i]), 8, bold=True, color=ACCENT)
             # Shorten the place name rather than the dates and nights.
-            tail = f"  —  {when}{extra}"
-            room = col_w - 24 - pdfmetrics.stringWidth(tail, self.font, 8.5)
+            tail = f"  —  {when}{extra}" + (" · place entered by hand" if trips.typed_place(t) else "")
+            room = (2 * col_w if len(which) == 1 else col_w) - 24 - self.width(tail, 8.5)
             self.text(cx + 14, cy, self.fit(label, 8.5, max(room, 40)) + tail, 8.5)
-        y -= math.ceil(len(shown) / 2) * 14 + 4
+        return y - math.ceil(len(which) / 2) * 14
 
-        if t.get("notes"):
-            for line in self.wrap(t["notes"], 9, PAGE_W - 2 * M)[:8]:
-                self.text(M, y, line, 9)
-                y -= 12
-            y -= 4
-
-        # Photos: four on the trip's page, then more pages of six if more were chosen
-        by_path = {p["path"]: p for p in t["photos"]}
-        sel = [by_path[s] for s in t.get("selected", []) if s in by_path]
-        first, rest = sel[:4], sel[4:]
-        if first:
-            self.photo_grid(first, t, M, 44, PAGE_W - 2 * M, y - 44)
-        self.footer()
-        while rest:
-            page, rest = rest[:6], rest[6:]
-            y = PAGE_H - M - 6
-            self.text(M, y, f"TRIP {n} (CONTINUED)", 9, bold=True, color=ACCENT)
-            y -= 20
-            self.text(M, y, self.fit(t.get("title", ""), 14, PAGE_W - 2 * M, bold=True), 14, bold=True)
-            y -= 16
-            self.photo_grid(page, t, M, 44, PAGE_W - 2 * M, y - 44, cols=2)
-            self.footer()
-        self.closeup_pages(n, t)
+    def lines(self, lines, most, y):
+        """Print up to `most` lines of the story. Returns y below them and the lines left over."""
+        for line in lines[:most]:
+            self.text(M, y, line, 9)
+            y -= 12
+        return (y - 4 if lines else y), lines[most:]
 
     def closeup_pages(self, n, t):
         """Close-up maps of small areas where lots of photos were taken, four to a page."""
@@ -420,7 +559,7 @@ class Report:
                 c.rect(ix, iy, iw, ih, stroke=1, fill=0)
                 c.setLineWidth(1)
                 text = self.fit(labels[p["path"]], 10, iw - 36, bold=True)
-                bw = pdfmetrics.stringWidth(text, self.bold, 10) + 30
+                bw = self.width(text, 10, bold=True) + 30
                 c.setFillColor(ACCENT)
                 c.rect(ix, iy + ih - 20, bw, 20, stroke=0, fill=1)
                 self.star(ix + 11, iy + ih - 9.5, 5, HexColor("#ffffff"))
@@ -437,6 +576,10 @@ class Report:
             src = os.path.basename(p["path"]) + (f"  ·  {p['camera']}" if p.get("camera") else "")
             if p.get("loc_src") == "timeline":
                 src += "  ·  location from Google Timeline"
+            elif trips.typed_place(trip):
+                src += "  ·  place entered by hand"
+            if p.get("time_src") == "name":
+                src += "  ·  date from the file name"
             self.text(ix, ty - 9, self.fit(src, 6.5, max(iw, 120)), 6.5, color=MUTED)
 
 
@@ -576,5 +719,6 @@ def _place_window(size, win, lo, hi, bias):
 
 
 def build_pdf(project, out_path):
+    maps.start_over()
     Report(project, out_path).build()
     return out_path
