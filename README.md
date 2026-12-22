@@ -52,6 +52,8 @@ conda activate photostory
 python -m photostory
 ```
 
+After updating PhotoStory, run `conda env update -f environment.yml` once.
+
 To remove it all later, run `conda env remove -n photostory` and delete the folder.
 
 ## Use it
@@ -111,17 +113,22 @@ map areas), so you can close the app and carry on later.
 ## How trips are worked out
 
 * Each photo's date, time and GPS position come from the photo file itself (EXIF), the data your phone
-  records when you take it. Photos without a date are skipped.
+  records when you take it. If there's no date inside the file, one in its name (e.g. `IMG_20240512_143321.jpg`)
+  is used. Photos without a date, and screenshots, are skipped.
 * A trip is a run of photos taken away from home, with no gap of more than 36 hours. Trips shorter than
   one night are skipped unless you change "Shortest trip" to 0.
 * Within a trip, photos within 30 km of each other are one stop. The nights at each stop are guessed from
-  where the last photo of each day was taken.
+  where the last photo of each day was taken; a day without photos counts as spent where you were before it.
 * Photos without GPS, taken during a trip, are included in that trip.
 * In the PDF, photos are cropped a little to line up neatly, keeping everyone's face in view.
 * Photos without GPS still show a trip abroad if they were taken in another time zone than home's
-  (phones record the time zone). Type where it was under the trip, e.g. `Shanghai, China`.
+  (phones record the time zone; daylight saving at home is allowed for). Type where it was under the trip,
+  e.g. `Shanghai, China`.
 * A trip it can't find at all (no GPS and the same time zone as home) can be added by its dates
-  with **Add a trip it didn't find**.
+  with **Add a trip it didn't find**. If the dates cover a trip it did find, the new one takes its place; remove
+  the new one to go back.
+* The PDF says dates and places come from the photo files, and marks any that came from your Google Timeline,
+  a file name or you.
 * If your photos have no location, turn it on in the camera: on Samsung, Camera › Settings ›
   Location tags; on iPhone, Settings › Privacy › Location Services › Camera.
 
@@ -146,3 +153,12 @@ python -m photostory scan --photos "~/Dropbox/Camera Uploads" --people ~/PhotoSt
     --from 2023-01-01 --to 2025-12-31 --home "Bristol, UK"
 python -m photostory pdf
 ```
+
+## Tests
+
+```
+pip install pypdf
+python -m unittest
+```
+
+They use made-up photos and don't need the internet.
