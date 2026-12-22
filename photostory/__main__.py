@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from . import app, pipeline, report
+from .util import clean_path
 
 DEFAULT_OUT = str(Path.home() / "PhotoStory")
 
@@ -32,6 +33,11 @@ def main():
     if args.cmd in (None, "app"):
         app.serve(args.out, port=getattr(args, "port", 8765))
     elif args.cmd == "scan":
+        # A quoted "~/..." reaches us as it is, so it's expanded here.
+        args.photos, args.people = clean_path(args.photos), clean_path(args.people)
+        for folder in filter(None, (args.photos, args.people)):
+            if not os.path.isdir(folder):
+                raise SystemExit(f"There's no folder {folder}")
         settings = {"photos": args.photos, "people_dir": args.people, "date_from": args.date_from,
                     "date_to": args.date_to, "home": "\n".join(args.home), "min_km": args.min_km,
                     "min_nights": args.min_nights, "photos_per_trip": args.photos_per_trip}
@@ -53,7 +59,7 @@ def main():
         if not proj:
             raise SystemExit("No scan found. Run the scan first.")
         out = args.output or os.path.join(args.out, "Travel together.pdf")
-        report.build_pdf(proj, out)
+        report.build_pdf(proj, clean_path(out))
         print("Wrote", out)
 
 

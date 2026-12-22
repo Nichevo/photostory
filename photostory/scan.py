@@ -13,7 +13,7 @@ try:
 except ImportError:  # HEIC photos are skipped without it
     pass
 
-from .util import load_json, save_json
+from .util import clean_path, load_json, save_json
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".heic", ".heif", ".hif", ".avif", ".dng", ".png", ".tif", ".tiff", ".webp"}
 VIDEO_EXTS = {".mov", ".mp4", ".m4v", ".3gp", ".avi", ".mkv"}
@@ -23,6 +23,7 @@ _NAME_PATTERNS = [
     re.compile(r"(20\d\d|19\d\d)-(\d\d)-(\d\d)[ _](\d\d)\.(\d\d)\.(\d\d)"),
     re.compile(r"(20\d\d|19\d\d)(\d\d)(\d\d)[_-](\d\d)(\d\d)(\d\d)"),
 ]
+_SCREENSHOT = re.compile(r"screen[ _-]?shots?|screen[ _-]?capture", re.I)
 
 
 def _ratio(v):
@@ -75,6 +76,14 @@ def _date_from_name(name):
     return None
 
 
+def is_screenshot(info):
+    """Phones save screenshots next to photos. They have no camera or location, and say so in the name."""
+    if info.get("camera") or info.get("lat") is not None:
+        return False
+    folder, name = os.path.split(info["path"])
+    return bool(_SCREENSHOT.search(name) or _SCREENSHOT.search(os.path.basename(folder)))
+
+
 def read_photo(path):
     """Return a dict of metadata for one photo, or None if it can't be read."""
     info = {"path": path, "time": None, "lat": None, "lon": None, "camera": "", "w": 0, "h": 0}
@@ -100,6 +109,8 @@ def read_photo(path):
                         info["lat"], info["lon"] = round(lat, 6), round(lon, 6)
     except Exception:
         return None
+    # Where the date came from is shown in the PDF, so it doesn't claim more than the file says.
+    info["time_src"] = "exif" if dt else "name"
     dt = dt or _date_from_name(os.path.basename(path))
     if dt:
         info["time"] = dt.isoformat(timespec="seconds")
@@ -120,6 +131,16 @@ def list_photos(folder, skipped=None):
                 skipped[ext or "(none)"] = skipped.get(ext or "(none)", 0) + 1
 
 
+def _cached_info_ok(info):
+    """Older versions didn't note whether a date came from the file name. A photo with a camera or time
+    zone has its date in the file; any other needs reading again."""
+    if "time_src" not in info:
+        if not (info.get("camera") or info.get("tz") or not info.get("time")):
+            return False
+        info["time_src"] = "exif"
+    return True
+
+
 def scan_folder(folder, cache_path, date_from=None, date_to=None, progress=None, stats=None):
     """Read metadata for every photo under folder. Results are cached by path, size and mtime.
 
@@ -128,6 +149,9 @@ def scan_folder(folder, cache_path, date_from=None, date_to=None, progress=None,
     """
     stats = stats if stats is not None else {}
     unreadable = []
+    folder = clean_path(folder)
+    if not os.path.isdir(folder):
+        raise FileNotFoundError(f"The photo folder “{folder}” doesn't exist.")
     cache = load_json(cache_path, {})
     skipped = {}
     paths = list(list_photos(folder, skipped))
@@ -139,7 +163,7 @@ def scan_folder(folder, cache_path, date_from=None, date_to=None, progress=None,
             continue
         key = f"2:{st.st_size}:{int(st.st_mtime)}"  # bump the number when read_photo learns something new
         hit = cache.get(p)
-        if hit and hit.get("key") == key:
+        if hit and hit.get("key") == key and _cached_info_ok(hit["info"]):
             results.append(hit["info"])
         else:
             todo.append((p, key))
@@ -166,8 +190,12 @@ def scan_folder(folder, cache_path, date_from=None, date_to=None, progress=None,
                   "undated": sum(1 for i in results if not i.get("time")),
                   "heic_support": "pillow_heif" in globals()})
     out = []
+    stats["screenshots"] = 0
     for info in results:
         if not info.get("time"):
+            continue
+        if is_screenshot(info):
+            stats["screenshots"] += 1
             continue
         d = datetime.fromisoformat(info["time"]).date()
         if date_from and d < date_from:

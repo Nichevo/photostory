@@ -6,9 +6,12 @@ import hashlib
 import json
 import os
 import queue
+import socket
 import threading
 import traceback
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +19,7 @@ from pathlib import Path
 
 from . import __version__, geo, maps, pipeline, report, trips
 from .images import jpeg_bytes, open_upright
-from .util import load_json, save_json
+from .util import clean_path, load_json, save_json
 
 STATIC = Path(__file__).with_name("static")
 DEFAULTS = {"photos": "", "people_dir": "", "timeline": "", "date_from": "", "date_to": "", "home": "", "min_km": 50,
@@ -34,6 +37,7 @@ class App:
         self.state_path = os.path.join(out_dir, "app.json")
         self.job = {"running": False, "pct": 0, "msg": "", "error": ""}
         self.lock = threading.Lock()
+        self._known = {}  # story folder -> (project file's stamp, photo paths)
         self.dialogs = queue.Queue()  # folder pickers must run on the main thread (macOS)
         self._migrate()
         current = load_json(self.state_path, {}).get("current")
@@ -51,13 +55,13 @@ class App:
                 if f in ("project.json", "settings.json") or f.endswith(".pdf"):
                     os.replace(os.path.join(self.root, f), os.path.join(dest, f))
 
-    @property
-    def out_dir(self):
-        return os.path.join(self.stories_dir, self.current)
-
-    @property
-    def settings_path(self):
-        return os.path.join(self.out_dir, "settings.json")
+    def story_dir(self, story_id):
+        """A story's folder, or None if there's no such story. Every request says which story it is
+        for, as two browser tabs can have different ones open."""
+        if not story_id or story_id != os.path.basename(story_id) or story_id in (".", ".."):
+            return None
+        d = os.path.join(self.stories_dir, story_id)
+        return d if os.path.isdir(d) else None
 
     def open_story(self, story_id):
         self.current = story_id
@@ -65,12 +69,16 @@ class App:
 
     def new_story(self):
         os.makedirs(self.stories_dir, exist_ok=True)
-        story_id = "story-" + datetime.now().strftime("%Y%m%d-%H%M%S")
-        os.makedirs(os.path.join(self.stories_dir, story_id), exist_ok=True)
+        base = story_id = "story-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+        n = 1
+        while os.path.exists(os.path.join(self.stories_dir, story_id)):
+            n += 1
+            story_id = f"{base}-{n}"
+        os.makedirs(os.path.join(self.stories_dir, story_id))
         # Start from the last story's folders and home, which rarely change.
         last = getattr(self, "current", None)
         if last:
-            prev = self.settings()
+            prev = self.settings(os.path.join(self.stories_dir, last))
             save_json(os.path.join(self.stories_dir, story_id, "settings.json"),
                       {k: prev[k] for k in ("photos", "people_dir", "timeline", "home", "min_km", "min_nights",
                                             "photos_per_trip")})
@@ -91,11 +99,11 @@ class App:
                             "updated": os.path.getmtime(os.path.join(d, "project.json")) if proj else os.path.getmtime(d)})
         return sorted(out, key=lambda s: -s["updated"])
 
-    def settings(self):
-        return {**DEFAULTS, **load_json(self.settings_path, {})}
+    def settings(self, out):
+        return {**DEFAULTS, **load_json(os.path.join(out, "settings.json"), {})}
 
-    def project(self):
-        return pipeline.load_project(self.out_dir)
+    def save_settings(self, out, settings):
+        save_json(os.path.join(out, "settings.json"), settings)
 
     def start_job(self, fn):
         with self.lock:
@@ -115,24 +123,23 @@ class App:
         threading.Thread(target=work, daemon=True).start()
         return True
 
-    def start_scan(self, settings):
-        save_json(self.settings_path, settings)
-        out = self.out_dir
+    def start_scan(self, out, settings):
+        self.save_settings(out, settings)
         return self.start_job(lambda: pipeline.run(settings, out, self._progress, self.cache_dir))
 
-    def start_choose(self):
-        out = self.out_dir
+    def start_choose(self, out):
         return self.start_job(lambda: pipeline.choose_photos(out, self._progress, self.cache_dir))
 
     def _progress(self, pct, msg):
         self.job["pct"], self.job["msg"] = pct, msg
 
-    def save_edits(self, edits):
+    def save_edits(self, out, edits):
+        """Apply what the page changed: only those trips and fields, so nothing else is disturbed."""
         with pipeline.LOCK:
-            return self._save_edits(edits)
+            return self._save_edits(out, edits)
 
-    def _save_edits(self, edits):
-        proj = self.project()
+    def _save_edits(self, out, edits):
+        proj = pipeline.load_project(out)
         if not proj:
             return None
         for k in ("title", "people", "cover_note", "cover_photo", "cover_map_view"):
@@ -145,7 +152,7 @@ class App:
                 continue
             paths = {p["path"] for p in t["photos"]}
             if "title" in e and e["title"] != t.get("title"):
-                t["title_edited"] = True
+                t["title_edited"] = bool(e["title"].strip())
             for k in ("title", "notes", "include", "map_view", "hidden_stops", "closeups_off"):
                 if k in e:
                     t[k] = e[k]
@@ -158,19 +165,29 @@ class App:
             if "stars" in e:
                 t["stars"] = [s for s in e["stars"] if s in paths]
             t["edited"] = True
-        pipeline.save_project(self.out_dir, proj)
+        pipeline.save_project(out, proj)
         return proj
 
-    def build(self):
-        proj = self.project()
-        name = "Travel together " + datetime.now().strftime("%Y-%m-%d %H%M") + ".pdf"
-        out = os.path.join(self.out_dir, name)
-        report.build_pdf(proj, out)
-        return out
+    def build(self, out):
+        """Make the PDF. Returns its path and a warning, or None, if some map pieces are missing."""
+        proj = pipeline.load_project(out)
+        path = os.path.join(out, "Travel together " + datetime.now().strftime("%Y-%m-%d %H%M") + ".pdf")
+        report.build_pdf(proj, path)
+        return path, ("Some pieces of the maps couldn't be downloaded, so they may look blank. Check your internet "
+                      "connection, then make the PDF again." if maps.missing else None)
 
-    def known_photo(self, path):
-        proj = self.project()
-        return bool(proj) and any(p["path"] == path for t in proj["trips"] for p in t["photos"])
+    def known_photo(self, out, path):
+        # Asked for every thumbnail, so the photo list is kept until the project file changes.
+        try:
+            st = os.stat(pipeline.project_path(out))
+        except OSError:
+            return False
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = self._known.get(out)
+        if not hit or hit[0] != stamp:
+            proj = pipeline.load_project(out) or {"trips": []}
+            hit = self._known[out] = (stamp, {p["path"] for t in proj["trips"] for p in t["photos"]})
+        return path in hit[1]
 
     def thumb(self, path, size):
         key = hashlib.sha1(f"{path}|{size}".encode()).hexdigest()
@@ -227,12 +244,18 @@ def _ask_directory(start):
         return None  # no folder picker available; the page asks for the path to be typed
 
 
-def make_handler(app):
+def make_handler(app, port):
+    # Only this app's own page may use it. Checking Host stops another website from pointing its own name
+    # at this computer to read stories; checking Origin stops one from sending changes.
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    if port == 80:
+        hosts |= {"127.0.0.1", "localhost"}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
-        def send(self, code, body, ctype="application/json"):
+        def send(self, code, body, ctype="application/json", keep=False):
             if isinstance(body, (dict, list)):
                 body = json.dumps(body).encode()
             elif isinstance(body, str):
@@ -240,8 +263,9 @@ def make_handler(app):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            cache = "max-age=3600" if ctype == "image/jpeg" else "no-store"
-            self.send_header("Cache-Control", cache)
+            self.send_header("Cache-Control", "max-age=3600" if keep else "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
             self.wfile.write(body)
 
@@ -249,18 +273,40 @@ def make_handler(app):
             n = int(self.headers.get("Content-Length") or 0)
             return json.loads(self.rfile.read(n) or b"{}")
 
+        def allowed(self):
+            origin = self.headers.get("Origin")
+            return (self.headers.get("Host", "").lower() in hosts
+                    and (not origin or origin.lower() in {"http://" + h for h in hosts}))
+
         def do_GET(self):
+            if not self.allowed():
+                return self.send(403, {"error": "This page isn't allowed to use PhotoStory."})
+            try:
+                self.get()
+            except (BrokenPipeError, ConnectionError):
+                pass  # the page moved on before the picture arrived
+            except Exception as e:
+                traceback.print_exc()
+                self.send(500, {"error": f"{type(e).__name__}: {e}"})
+
+        def get(self):
             u = urllib.parse.urlparse(self.path)
             q = urllib.parse.parse_qs(u.query)
             if u.path == "/":
                 return self.send(200, (STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
+            story = q.get("story", [app.current])[0]
+            out = app.story_dir(story)
+            if u.path == "/api/version":
+                return self.send(200, {"app": "PhotoStory", "version": __version__})
+            if not out:
+                return self.send(404, {"error": "No such story"})
             if u.path == "/api/state":
-                return self.send(200, {"version": __version__, "settings": app.settings(), "job": app.job,
-                                       "project": app.project(),
-                                       "out_dir": app.out_dir, "story": app.current, "stories": app.stories()})
+                return self.send(200, {"version": __version__, "settings": app.settings(out), "job": app.job,
+                                       "project": pipeline.load_project(out),
+                                       "out_dir": out, "story": story, "stories": app.stories()})
             if u.path == "/api/mapinfo":
                 # A trip's places (which can be unticked) and its close-up maps, for the map panel.
-                proj = app.project()
+                proj = pipeline.load_project(out)
                 t = next((t for t in (proj or {}).get("trips", []) if t["id"] == q.get("trip", [""])[0]), None)
                 if not t:
                     return self.send(404, {"error": "unknown trip"})
@@ -279,14 +325,14 @@ def make_handler(app):
             if u.path == "/thumb":
                 path = q.get("p", [""])[0]
                 size = min(int(q.get("s", ["360"])[0]), 1600)
-                if not app.known_photo(path):
+                if not app.known_photo(out, path):
                     return self.send(404, {"error": "unknown photo"})
                 try:
-                    return self.send(200, app.thumb(path, size), "image/jpeg")
+                    return self.send(200, app.thumb(path, size), "image/jpeg", keep=True)
                 except Exception as e:
                     return self.send(500, {"error": str(e)})
             if u.path in ("/map", "/api/mapview"):
-                proj = app.project()
+                proj = pipeline.load_project(out) or {"trips": []}
                 ts = [t for t in proj["trips"] if t.get("include", True)]
                 which = q.get("trip", [""])[0]
                 if which == "cover":
@@ -314,103 +360,115 @@ def make_handler(app):
                 return self.send(200, jpeg_bytes(img, 85), "image/jpeg")
             if u.path == "/face":
                 path = q.get("p", [""])[0]
-                if not app.known_photo(path):
+                if not app.known_photo(out, path):
                     return self.send(404, {"error": "unknown photo"})
                 try:
                     return self.send(200, app.face_crop(path, [float(v) for v in q.get("b", [""])[0].split(",")]),
-                                     "image/jpeg")
+                                     "image/jpeg", keep=True)
                 except Exception as e:
                     return self.send(500, {"error": str(e)})
             if u.path == "/pdf":
                 path = q.get("p", [""])[0]
-                if os.path.dirname(os.path.abspath(path)) != os.path.abspath(app.out_dir) or not path.endswith(".pdf"):
+                if os.path.dirname(os.path.abspath(path)) != os.path.abspath(out) or not path.endswith(".pdf"):
                     return self.send(404, {"error": "not found"})
                 return self.send(200, Path(path).read_bytes(), "application/pdf")
             self.send(404, {"error": "not found"})
 
         def do_POST(self):
+            if not self.allowed():
+                return self.send(403, {"error": "This page isn't allowed to use PhotoStory."})
             u = urllib.parse.urlparse(self.path)
             try:
                 data = self.body()
-                if u.path == "/api/scan":
-                    s = {**DEFAULTS, **data}
-                    if not os.path.isdir(s["photos"]):
-                        return self.send(400, {"error": "That photo folder doesn't exist."})
-                    if s["people_dir"] and not os.path.isdir(s["people_dir"]):
-                        return self.send(400, {"error": "That reference photo folder doesn't exist."})
-                    ok = app.start_scan(s)
-                    return self.send(200 if ok else 409, app.job)
-                if u.path == "/api/choose":
-                    app.save_edits(data)
-                    ok = app.start_choose()
-                    return self.send(200 if ok else 409, app.job)
-                if u.path == "/api/project":
-                    return self.send(200, app.save_edits(data) or {})
-                if u.path == "/api/build":
-                    app.save_edits(data)
-                    out = app.build()
-                    return self.send(200, {"path": out, "url": "/pdf?p=" + urllib.parse.quote(out)})
+                if u.path == "/api/pick-folder":
+                    path = app.pick_folder(clean_path(data.get("start", "")))
+                    return self.send(200, {"path": path, "available": path is not None})
                 if u.path in ("/api/story/new", "/api/story/open"):
                     if app.job["running"]:
                         return self.send(409, {"error": "Please wait until the current step has finished."})
                     sid = app.new_story() if u.path.endswith("new") else data.get("id", "")
-                    if not os.path.isdir(os.path.join(app.stories_dir, os.path.basename(sid))):
+                    if not app.story_dir(sid):
                         return self.send(404, {"error": "No such story"})
-                    app.open_story(os.path.basename(sid))
-                    return self.send(200, {"story": app.current})
+                    app.open_story(sid)
+                    return self.send(200, {"story": sid})
+                # Everything else changes a story, so the page must say which one it is showing.
+                out = app.story_dir(data.get("story"))
+                if not out:
+                    return self.send(409, {"error": "Please reload this page."})
+
+                def project():
+                    return pipeline.load_project(out)
+
+                if data.get("edits"):
+                    app.save_edits(out, data["edits"])
+                if u.path == "/api/scan":
+                    s = {**app.settings(out), **{k: v for k, v in data.get("settings", {}).items() if k in DEFAULTS}}
+                    for k in ("photos", "people_dir"):
+                        s[k] = clean_path(s[k])
+                    if not os.path.isdir(s["photos"]):
+                        return self.send(400, {"error": "That photo folder doesn't exist."})
+                    if s["people_dir"] and not os.path.isdir(s["people_dir"]):
+                        return self.send(400, {"error": "That reference photo folder doesn't exist."})
+                    ok = app.start_scan(out, s)
+                    return self.send(200 if ok else 409, app.job)
+                if u.path == "/api/choose":
+                    ok = app.start_choose(out)
+                    return self.send(200 if ok else 409, app.job)
+                if u.path == "/api/project":
+                    return self.send(200, {"ok": True})  # the edits are saved above
+                if u.path == "/api/build":
+                    path, warning = app.build(out)
+                    return self.send(200, {"path": path, "warning": warning, "url": "/pdf?" + urllib.parse.urlencode(
+                        {"story": data["story"], "p": path})})
                 if u.path == "/api/write":
-                    app.save_edits(data.get("edits", {}))
-                    out, ids, over = app.out_dir, data.get("ids", []), bool(data.get("overwrite"))
+                    ids, over = data.get("ids", []), bool(data.get("overwrite"))
                     ok = app.start_job(lambda: pipeline.write_stories(out, ids, over, app._progress))
                     return self.send(200 if ok else 409, app.job)
                 if u.path == "/api/settings":
                     # Remember what's typed in the settings as it's typed, not only when trips are found.
-                    s = {**app.settings(), **{k: v for k, v in data.items() if k in DEFAULTS}}
-                    save_json(app.settings_path, s)
+                    s = {**app.settings(out), **{k: v for k, v in data.get("settings", {}).items() if k in DEFAULTS}}
+                    app.save_settings(out, s)
                     return self.send(200, {"ok": True})
                 if u.path == "/api/place":
-                    app.save_edits(data.get("edits", {}))
-                    ok = pipeline.set_place(app.out_dir, data["id"], data.get("text", ""))
+                    ok = pipeline.set_place(out, data["id"], data.get("text", ""))
                     if not ok:
                         return self.send(400, {"error": f"Couldn't find “{data.get('text', '')}”. Try adding the country."})
-                    return self.send(200, {"project": app.project()})
+                    return self.send(200, {"project": project()})
                 if u.path == "/api/add-trip":
-                    app.save_edits(data.get("edits", {}))
-                    err = pipeline.add_trip(app.out_dir, app.cache_dir, data["from"], data["to"], data.get("place", ""))
-                    return self.send(200, {"project": app.project(), "warning": err} if not err or err.startswith("Added")
-                                     else {"error": err})
+                    added, said = pipeline.add_trip(out, app.cache_dir, data["from"], data["to"], data.get("place", ""))
+                    if not added:
+                        return self.send(400, {"error": said})
+                    return self.send(200, {"project": project(), "warning": said})
                 if u.path == "/api/remove-trip":
-                    pipeline.remove_added_trip(app.out_dir, data["id"])
-                    return self.send(200, {"project": app.project()})
+                    pipeline.remove_added_trip(out, data["id"])
+                    return self.send(200, {"project": project()})
                 if u.path == "/api/face":
-                    ok = pipeline.name_face(app.out_dir, app.cache_dir, data["path"], data["box"], data.get("name"),
+                    ok = pipeline.name_face(out, app.cache_dir, data["path"], data["box"], data.get("name"),
                                             bool(data.get("family")))
-                    return self.send(200 if ok else 400, {"ok": ok, "project": app.project()})
+                    return self.send(200 if ok else 400, {"ok": ok, "project": project()})
                 if u.path == "/api/forget":
                     from . import faces
 
-                    app.save_edits(data.get("edits", {}))
                     faces.forget(data.get("name", ""))
-                    pipeline.recheck_faces(app.out_dir, app.cache_dir)
-                    return self.send(200, {"project": app.project()})
+                    pipeline.recheck_faces(out, app.cache_dir)
+                    return self.send(200, {"project": project()})
                 if u.path == "/api/recheck":
-                    app.save_edits(data.get("edits", {}))
-                    pipeline.recheck_faces(app.out_dir, app.cache_dir)
-                    return self.send(200, {"project": app.project()})
+                    pipeline.recheck_faces(out, app.cache_dir)
+                    return self.send(200, {"project": project()})
                 if u.path == "/api/open-people":
-                    folder = app.settings().get("people_dir")
+                    folder = clean_path(app.settings(out).get("people_dir"))
                     if not folder or not os.path.isdir(folder):
                         return self.send(400, {"error": "Set the reference photos folder first."})
                     _open_folder(folder)
                     return self.send(200, {"ok": True})
                 if u.path in ("/api/split", "/api/merge"):
-                    app.save_edits(data.get("edits", {}))
                     fn = pipeline.split if u.path.endswith("split") else pipeline.merge
-                    ok = fn(app.out_dir, data.get("id", ""))
-                    return self.send(200 if ok else 400, {"ok": ok, "project": app.project()})
-                if u.path == "/api/pick-folder":
-                    path = app.pick_folder(data.get("start", ""))
-                    return self.send(200, {"path": path, "available": path is not None})
+                    if not fn(out, data.get("id", "")):
+                        return self.send(400, {"error": "This trip only covers one area, so it can't be split."
+                                               if u.path.endswith("split") else
+                                               "These parts can't be joined, because a trip you added now covers some of "
+                                               "the same days. Remove that trip first."})
+                    return self.send(200, {"project": project()})
             except Exception as e:
                 traceback.print_exc()
                 return self.send(500, {"error": f"{type(e).__name__}: {e}"})
@@ -419,11 +477,47 @@ def make_handler(app):
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    # On Windows "reuse address" would let two copies of PhotoStory share the port, with either answering.
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def running_version(url):
+    """The version of PhotoStory already answering at url: "" for one too old to say, None if it isn't one."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url + "api/version", timeout=5) as r:
+            data = json.loads(r.read())
+        return data.get("version", "") if data.get("app") == "PhotoStory" else None
+    except urllib.error.HTTPError as e:
+        return "" if b"not found" in e.read(200) else None
+    except (OSError, ValueError):
+        return None
+
+
 def serve(out_dir, port=8765, open_browser=True):
     os.makedirs(out_dir, exist_ok=True)
-    app = App(out_dir)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
     url = f"http://127.0.0.1:{port}/"
+    app = App(out_dir)
+    try:
+        server = Server(("127.0.0.1", port), make_handler(app, port))
+    except OSError:
+        version = running_version(url)
+        if version == __version__:
+            print(f"PhotoStory is already running at {url}, so this copy isn't needed. You can close this window.")
+            if open_browser:
+                webbrowser.open(url)
+            return
+        if version is not None:
+            raise SystemExit("An older version of PhotoStory is still running. Close its black window, then start this again.")
+        raise SystemExit(f"Another program is using port {port}. Close it, or start PhotoStory with:  "
+                         f"python -m photostory app --port {port + 1}")
     print(f"PhotoStory is running at {url}")
     print(f"Files are saved in {out_dir}")
     print("Press Ctrl+C here to stop it.")

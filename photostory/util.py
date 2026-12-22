@@ -1,26 +1,59 @@
 import json
 import os
+import threading
+import time
 from pathlib import Path
 
 APP_DIR = Path(os.environ.get("PHOTOSTORY_HOME", Path.home() / ".photostory"))
 USER_AGENT = "photostory-evidence/0.1 (personal photo report tool)"
 
 
+def _retry(fn, tries=40):
+    """Windows refuses to open or replace a file while another thread has it open, so try again for
+    a couple of seconds before giving up."""
+    for n in range(tries):
+        try:
+            return fn()
+        except PermissionError:
+            if n == tries - 1:
+                raise
+            time.sleep(0.05)
+
+
 def load_json(path, default):
-    try:
+    """The file's contents, or default if there is no such file or it isn't JSON. A file that exists
+    but can't be opened is an error: treating it as empty could lead to it being overwritten."""
+    def read():
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, ValueError):
+
+    try:
+        return _retry(read)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
         return default
 
 
 def save_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_suffix(f"{path.suffix}.{threading.get_ident()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, ensure_ascii=False)
-    os.replace(tmp, path)
+    _retry(lambda: os.replace(tmp, path))
+
+
+def clean_path(text):
+    """A path as people paste it: without quotes (Windows' "Copy as path" adds them), with ~ expanded."""
+    text = (text or "").strip().strip('"').strip("'").strip()
+    return os.path.expanduser(text) if text else ""
+
+
+def number(value, default):
+    """A number from a settings box, or default if the box was left blank."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
 
 
 class Store:

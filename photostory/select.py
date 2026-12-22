@@ -13,6 +13,30 @@ def _even_sample(items, n):
     return [items[int(i * step)] for i in range(n)]
 
 
+def look(p, matcher, store):
+    """A photo's sharpness and face data, from the cache or by opening it. None if it can't be opened,
+    e.g. a Dropbox file that isn't on this computer yet; that isn't cached, so it's tried again."""
+    key = f"v2|{p['path']}|{p.get('w')}x{p.get('h')}"
+    res = store.get(key)
+    if res and not res.get("sharp"):
+        res = None  # older versions cached photos they couldn't open as having no faces
+    if res is None or (matcher and not res.get("detected")):
+        res = res or {"faces": []}
+        try:
+            if not res.get("sharp"):
+                # At least 0.1, because 0 means "couldn't be opened" in older caches.
+                res["sharp"] = max(0.1, round(sharpness(open_upright(p["path"], 1024)), 1))
+        except Exception:
+            return None
+        if matcher:
+            found = matcher.detect(p["path"])
+            if found is None:
+                return None
+            res["faces"], res["detected"] = found, True
+        store.put(key, res)
+    return res
+
+
 def analyse_trip(trip, matcher, store, progress=None):
     """Fill in "score", "people", "faces" and "unsure" for a sample of the trip's photos.
 
@@ -27,22 +51,15 @@ def analyse_trip(trip, matcher, store, progress=None):
         last = t
     sample = _even_sample(distinct, MAX_ANALYSED_PER_TRIP)
     for n, p in enumerate(sample, 1):
-        key = f"v2|{p['path']}|{p.get('w')}x{p.get('h')}"
-        res = store.get(key)
-        if res is None or (matcher and not res.get("detected")):
-            res = res or {"sharp": 0.0, "faces": []}
-            if not res.get("sharp"):
-                try:
-                    res["sharp"] = round(sharpness(open_upright(p["path"], 1024)), 1)
-                except Exception:
-                    pass
-            if matcher:
-                res["faces"] = matcher.detect(p["path"])
-                res["detected"] = True
-            store.put(key, res)
-            if n % 25 == 0:
-                store.commit()
-        apply(p, res, matcher)
+        res = look(p, matcher, store)
+        if n % 25 == 0:
+            store.commit()
+        if res is None:
+            # Left unscored so it isn't suggested; "Check faces again" gives it another go.
+            p["unopened"] = True
+            p["score"] = -1.0
+        else:
+            apply(p, res, matcher)
         if progress:
             progress(n, len(sample))
     store.commit()
@@ -52,6 +69,7 @@ def analyse_trip(trip, matcher, store, progress=None):
 
 def apply(p, res, matcher):
     ident = matcher.identify(p["path"], res.get("faces", [])) if matcher else {"people": {}, "unsure": []}
+    p.pop("unopened", None)
     p["people"] = sorted(ident["people"])
     p["faces"] = len(res.get("faces", []))
     # Face positions let the PDF crop photos without cutting anyone off.
@@ -63,9 +81,9 @@ def apply(p, res, matcher):
 def rescore(trip, matcher, store):
     """Re-check who is in each analysed photo, e.g. after a face was named."""
     for p in trip["photos"]:
-        if p.get("score", -1) >= 0:
+        if p.get("score", -1) >= 0 or p.get("unopened"):
             res = store.get(f"v2|{p['path']}|{p.get('w')}x{p.get('h')}")
-            if res is not None:
+            if res and res.get("sharp"):
                 apply(p, res, matcher)
 
 
@@ -91,8 +109,20 @@ def _score(p, people, sharp, matcher):
     return score
 
 
+def relook(trip, matcher, store):
+    """Before a re-check, open the photos that couldn't be opened last time or were never checked for faces."""
+    for p in trip["photos"]:
+        if p.get("score", -1) >= 0 or p.get("unopened"):
+            look(p, matcher, store)
+    store.commit()
+
+
 def pick(trip, k=4):
-    """Choose k photos: highest scores, but avoid several from the same hour or day."""
+    trip["selected"] = best(trip, k)
+
+
+def best(trip, k=4):
+    """The k photos to suggest: highest scores, but avoid several from the same hour or day."""
     cands = [p for p in trip["photos"] if p.get("score", -1) >= 0]
     chosen = []
     while cands and len(chosen) < k:
@@ -109,8 +139,8 @@ def pick(trip, k=4):
                     pen += 8
             return p["score"] - pen
 
-        best = max(cands, key=adjusted)
-        chosen.append(best)
-        cands.remove(best)
+        top = max(cands, key=adjusted)
+        chosen.append(top)
+        cands.remove(top)
     chosen.sort(key=lambda p: p["time"])
-    trip["selected"] = [p["path"] for p in chosen]
+    return [p["path"] for p in chosen]
