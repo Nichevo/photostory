@@ -2,7 +2,7 @@
 from collections import Counter
 from datetime import datetime, timedelta
 
-from . import geo
+from . import geo, zones
 
 
 def _t(p):
@@ -22,6 +22,7 @@ def find_trips(photos, homes, min_km=50, max_gap_hours=36, min_nights=1, min_pho
     gap = timedelta(hours=max_gap_hours)
     long_gap = timedelta(days=same_area_gap_days)
     home_tz = home_timezones(photos, homes, min_km)
+    home_days = zones.home_offsets(photos, homes)
 
     def continues(cur, p):
         """Does photo p carry on the trip in cur? Days without photos are normal on a trip, so a
@@ -41,8 +42,9 @@ def find_trips(photos, homes, min_km=50, max_gap_hours=36, min_nights=1, min_pho
         Without GPS, a photo taken in another time zone than home's must have been taken away."""
         if p["lat"] is not None:
             return all(geo.haversine_km((p["lat"], p["lon"]), h) > min_km for h in homes)
-        if p.get("tz") and home_tz and p["tz"] not in home_tz:
-            return True
+        if p.get("tz") and (home_tz or home_days):
+            if p["tz"] not in home_tz and (p["time"][:10], p["tz"]) not in home_days:
+                return True
         return None
 
     raw, cur = [], None
@@ -80,8 +82,8 @@ def find_trips(photos, homes, min_km=50, max_gap_hours=36, min_nights=1, min_pho
         # Photos without GPS (e.g. edited copies, some cameras) taken during the trip belong to it too.
         members = [p for p in photos if start <= _t(p) <= end]
         trip = _describe([p for p in group if p["lat"] is not None], members, start, end, nights, stop_km)
-        zones = Counter(p["tz"] for p in group if p.get("tz"))
-        trip["tz"] = zones.most_common(1)[0][0] if zones else ""
+        seen = Counter(p["tz"] for p in group if p.get("tz"))
+        trip["tz"] = seen.most_common(1)[0][0] if seen else ""
         trips.append(trip)
     for i, t in enumerate(trips, 1):
         t["id"] = f"trip{i}"
@@ -89,13 +91,9 @@ def find_trips(photos, homes, min_km=50, max_gap_hours=36, min_nights=1, min_pho
 
 
 def home_timezones(photos, homes, min_km):
-    """Time zones (e.g. "+10:00") of photos taken at home. Daylight saving gives a home two zones."""
+    """Time zones (e.g. "+10:00") of photos known to be taken at home; see zones.py for the rest."""
     at_home = Counter(p["tz"] for p in photos if p.get("tz") and p["lat"] is not None and homes
                       and any(geo.haversine_km((p["lat"], p["lon"]), h) <= min_km for h in homes))
-    if not at_home:
-        # No photos with a location at home: assume home is the time zone most photos were taken in.
-        zones = Counter(p["tz"] for p in photos if p.get("tz"))
-        return {zones.most_common(1)[0][0]} if zones else set()
     total = sum(at_home.values())
     return {tz for tz, n in at_home.items() if n >= total * 0.05}
 
@@ -130,9 +128,12 @@ def _describe(gps_photos, members, start, end, nights, stop_km):
     last_of_day = {}
     for p in gps_photos:
         last_of_day[_t(p).date()] = p["_stop"]
-    for d, idx in last_of_day.items():
-        if d != end.date():
-            stops[idx]["nights"] += 1
+    # On a day without photos, assume we were still where the last photo before it was taken.
+    if gps_photos:
+        where = gps_photos[0]["_stop"]
+        for n in range(nights):
+            where = last_of_day.get(start.date() + timedelta(days=n), where)
+            stops[where]["nights"] += 1
     for s in stops:
         del s["_sum"]
 
@@ -269,8 +270,51 @@ def manual_trip(photos, start_day, end_day, stop_km=30):
 
 
 def stop_key(s):
-    """A stop's identity that survives refreshing trips: its position, to about 100 m."""
+    """A stop's identity on the page: its position, to about 100 m."""
     return f"{s['lat']:.3f},{s['lon']:.3f}"
+
+
+def _near(a, b, km):
+    return geo.haversine_km(a, b) < km
+
+
+def _point(key):
+    return tuple(float(v) for v in key.split(","))
+
+
+def carry_map_choices(olds, trip, stop_km=30):
+    """Keep the places and close-ups unticked in earlier versions of a trip. Their positions move a
+    little when photos are added or a trip is split, so match each to the nearest rather than exactly."""
+    hidden = {k for o in olds for k in o.get("hidden_stops") or []}
+    before = [s for o in olds for s in o["stops"]]
+    out = []
+    for s in trip["stops"] if hidden and before else []:
+        at = (s["lat"], s["lon"])
+        old = min(before, key=lambda b: geo.haversine_km(at, (b["lat"], b["lon"])))
+        if stop_key(old) in hidden and _near(at, (old["lat"], old["lon"]), stop_km):
+            out.append(stop_key(s))
+    trip["hidden_stops"] = out
+    off = [_point(k) for o in olds for k in o.get("closeups_off") or []]
+    names = [(_point(k), v) for o in olds for k, v in (o.get("closeup_names") or {}).items()]
+    trip["closeups_off"], trip["closeup_names"] = [], {}
+    if off or names:
+        for c in closeups(trip):
+            at = (c["lat"], c["lon"])
+            if any(_near(at, k, CLOSEUP_KM) for k in off):
+                trip["closeups_off"].append(c["key"])
+            close = [(geo.haversine_km(at, k), v) for k, v in names if _near(at, k, CLOSEUP_KM)]
+            if close:
+                trip["closeup_names"][c["key"]] = min(close)[1]
+
+
+def typed_place(trip):
+    """True if the user typed in where the trip was, because none of its photos has a location."""
+    return bool(trip["stops"]) and not any(p.get("lat") is not None for p in trip["photos"])
+
+
+def custom_title(trip):
+    """True if the user renamed the trip, rather than it having the title made from its places."""
+    return bool(trip.get("title")) and (bool(trip.get("title_edited")) or trip["title"] != trip_title(trip))
 
 
 def shown_stops(trip):

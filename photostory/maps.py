@@ -1,6 +1,7 @@
 """Draw a map image from OpenStreetMap tiles, with numbered markers and a route line."""
 import io
 import math
+import time
 import urllib.request
 
 from PIL import Image, ImageDraw, ImageFont
@@ -11,7 +12,18 @@ TILE = 256
 TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 ACCENT = (200, 40, 60)
 CREDIT = "© OpenStreetMap contributors"
-_offline = False
+# After several failed downloads in a row, stop asking for a little while rather than wait on every tile.
+MAX_FAILS = 3
+PAUSE_SECONDS = 30
+_fails = 0
+_paused_until = 0.0
+missing = 0  # tiles left blank since start_over(), so the app can say a PDF's maps are incomplete
+
+
+def start_over():
+    """Try the network again, whatever happened before, and count missing tiles afresh."""
+    global _fails, _paused_until, missing
+    _fails, _paused_until, missing = 0, 0.0, 0
 
 
 def _xy(lat, lon, z):
@@ -23,7 +35,7 @@ def _xy(lat, lon, z):
 
 
 def _tile(z, x, y):
-    global _offline
+    global _fails, _paused_until, missing
     n = 2 ** z
     x %= n
     if y < 0 or y >= n:
@@ -34,18 +46,34 @@ def _tile(z, x, y):
             return Image.open(path).convert("RGB")
         except Exception:
             pass
-    if _offline:
-        return None
+    for _ in range(2):
+        if time.time() < _paused_until:
+            break
+        img = _download(z, x, y, path)
+        if img is not None:
+            _fails = 0
+            return img
+        _fails += 1
+        if _fails >= MAX_FAILS:
+            _paused_until = time.time() + PAUSE_SECONDS
+    missing += 1
+    return None
+
+
+def _download(z, x, y, path):
     try:
         req = urllib.request.Request(TILE_URL.format(z=z, x=x, y=y), headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=15) as r:
             data = r.read()
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+    except Exception:
+        return None
+    try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-        return Image.open(io.BytesIO(data)).convert("RGB")
-    except Exception:
-        _offline = True  # don't wait on every tile once the network has failed
-        return None
+    except OSError:
+        pass  # the map can still be drawn; the tile just isn't kept
+    return img
 
 
 def _font(size):
@@ -62,11 +90,22 @@ def _latlon(x, y, z):
     return math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / n)))), x / n * 360 - 180
 
 
+def _unwrap(lons):
+    """Longitudes shifted by 360 where that brings them together, so places either side of the date line
+    (e.g. New Zealand and the Cook Islands) are neighbours rather than a world apart."""
+    if len(lons) < 2:
+        return list(lons)
+    ordered = sorted(lons)
+    gaps = [(b - a, b) for a, b in zip(ordered, ordered[1:])] + [(ordered[0] + 360 - ordered[-1], ordered[0])]
+    start = max(gaps)[1]  # just after the widest empty stretch
+    return [lon if lon >= start else lon + 360 for lon in lons]
+
+
 def fit(points, size, max_zoom=12, min_zoom=2, pad=70):
     """The view that shows all points: {"zoom", "lat", "lon"} (lat/lon of the centre)."""
     W, H = size
     lats = [p[0] for p in points]
-    lons = [p[1] for p in points]
+    lons = _unwrap([p[1] for p in points])
     zoom = min_zoom
     for z in range(max_zoom, min_zoom - 1, -1):
         x0, y1 = _xy(min(lats), min(lons), z)
@@ -77,7 +116,7 @@ def fit(points, size, max_zoom=12, min_zoom=2, pad=70):
     x0, y1 = _xy(min(lats), min(lons), zoom)
     x1, y0 = _xy(max(lats), max(lons), zoom)
     lat, lon = _latlon((x0 + x1) / 2, (y0 + y1) / 2, zoom)
-    return {"zoom": zoom, "lat": lat, "lon": lon}
+    return {"zoom": zoom, "lat": lat, "lon": (lon + 180) % 360 - 180}
 
 
 def render(points, size=(1200, 700), route=None, labels=None, max_zoom=12, min_zoom=2, view=None, dots=False):
@@ -102,7 +141,12 @@ def render(points, size=(1200, 700), route=None, labels=None, max_zoom=12, min_z
     if not got_tiles:
         _graticule(draw, zoom, left, top, W, H)
 
-    px = [(_xy(lat, lon, zoom)[0] - left, _xy(lat, lon, zoom)[1] - top) for lat, lon in points]
+    world = 2 ** zoom * TILE
+    px = []
+    for lat, lon in points:
+        x, y = _xy(lat, lon, zoom)
+        # The copy of the place nearest the middle of the map, as the world repeats sideways.
+        px.append((x + world * round((cx - x) / world) - left, y - top))
     if route and len(route) > 1:
         line = [px[i] for i in route]
         draw.line(line, fill=(255, 255, 255), width=9, joint="curve")

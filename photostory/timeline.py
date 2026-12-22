@@ -13,7 +13,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 
-from .util import load_json, save_json
+from .util import clean_path, load_json, save_json
 
 MAX_GAP = timedelta(minutes=60)  # how far a location fix may be from the photo's time
 
@@ -125,11 +125,14 @@ class Timeline:
         self.points.sort()
         self._vstarts = [v[0] for v in self.visits]
         self._ptimes = [p[0] for p in self.points]
+        self.moves.sort()
+        self._mstarts = [m[0] for m in self.moves]
 
     def travel(self, t):
         """How we were travelling at UTC time t ("plane", "train", "boat"), or ""."""
-        for s, e, mode in self.moves:
-            if s - timedelta(minutes=10) <= t <= e + timedelta(minutes=10):
+        i = bisect.bisect_right(self._mstarts, t)
+        for s, e, mode in reversed(self.moves[max(0, i - 5):i]):  # journeys hardly ever overlap
+            if t <= e:
                 return mode
         return ""
 
@@ -167,7 +170,7 @@ class Timeline:
 
 def _files(paths):
     for path in paths:
-        path = path.strip().strip('"')
+        path = clean_path(path)
         if not path:
             continue
         if os.path.isdir(path):
