@@ -5,7 +5,7 @@ from datetime import date, datetime
 
 from . import geo, select, trips
 from .scan import VIDEO_EXTS, scan_folder
-from .util import Store, load_json, save_json
+from .util import Store, clean_path, load_json, number, save_json
 
 
 # Held while reading-changing-writing the project file, since photo picking and the user's edits overlap.
@@ -29,7 +29,7 @@ def run(settings, out_dir, progress=lambda pct, msg: None, cache_dir=None):
     min_km, max_gap_hours, min_nights, photos_per_trip, title."""
     os.makedirs(out_dir, exist_ok=True)
     cache_dir = cache_dir or os.path.join(out_dir, "cache")
-    old = load_project(out_dir)
+    min_km = number(settings.get("min_km"), 50)
     d_from = date.fromisoformat(settings["date_from"]) if settings.get("date_from") else None
     d_to = date.fromisoformat(settings["date_to"]) if settings.get("date_to") else None
 
@@ -57,9 +57,9 @@ def run(settings, out_dir, progress=lambda pct, msg: None, cache_dir=None):
             place = geo.place_label(geo.reverse(*h))
             notes.append(f"Home was guessed from where most photos were taken: {place or h}.")
 
-    found = trips.find_trips(photos, homes, min_km=float(settings.get("min_km", 50)),
-                             max_gap_hours=float(settings.get("max_gap_hours", 36)),
-                             min_nights=int(settings.get("min_nights", 1)))
+    found = trips.find_trips(photos, homes, min_km=min_km,
+                             max_gap_hours=number(settings.get("max_gap_hours"), 36),
+                             min_nights=int(number(settings.get("min_nights"), 1)))
     progress(45, f"Found {len(found)} trips; looking up place names")
     for t in found:
         trips.name_places(t)
@@ -77,8 +77,24 @@ def run(settings, out_dir, progress=lambda pct, msg: None, cache_dir=None):
     if stats.get("undated"):
         notes.append(f"{stats['undated']} photos have no date in them (often screenshots or images saved from "
                      "messages), so they were left out.")
-    stats["months"] = month_summary(photos, homes, found, float(settings.get("min_km", 50)))
+    if stats.get("screenshots"):
+        notes.append(f"{stats['screenshots']} screenshots were left out.")
+    stats["months"] = month_summary(photos, homes, found, min_km)
 
+    # The scan above can take minutes, and the user may have carried on editing meanwhile. So read the
+    # story only now, and hold the lock until the refreshed one is saved.
+    with LOCK:
+        project = _merge_old(load_project(out_dir), found, photos, settings)
+        project.update(homes=homes, notes=notes + project["notes"], photo_total=len(photos),
+                       timeline_used=from_timeline > 0, stats=stats)
+        save_project(out_dir, project)
+    progress(100, "Done")
+    return project
+
+
+def _merge_old(old, found, photos, settings):
+    """The refreshed project: the trips just found, with everything the user did to the old ones."""
+    notes = []
     # Trips split into parts last time are split the same way again.
     splits = (old or {}).get("splits", [])
     split_parents, kept = {}, []
@@ -91,48 +107,78 @@ def run(settings, out_dir, progress=lambda pct, msg: None, cache_dir=None):
     found = kept
 
     # Trips the user added by hand, and places typed in for trips whose photos have no location.
-    manual = (old or {}).get("manual_trips", [])
+    manual = _unique_ids((old or {}).get("manual_trips", []))
+    replaced = {}
     places = (old or {}).get("places", [])
     for m in manual:
         t = trips.manual_trip(photos, m["from"], m["to"])
         if t:
             t["id"], t["manual"] = m["id"], True
+            out = [f for f in found if _overlap(f, t)]
+            replaced[m["id"]] = [f for f in out if not f.get("manual")]
             found = [f for f in found if not _overlap(f, t)] + [t]
+            for f in out:
+                if not _within(f, m):
+                    trips.name_places(f)
+                    notes.append(f"“{f['title']}” ({f['start'][:10]} to {f['end'][:10]}) was left out because it "
+                                 f"overlaps the trip you added for {m['from']} to {m['to']}. Remove the added trip "
+                                 "to get it back.")
     found.sort(key=lambda t: t["start"])
+    everything = found + [t for ts in replaced.values() for t in ts]
     for t in found:
         _apply_place(t, places)
-    for t in found:
+    for t in everything:
         t["include"] = True
         t["notes"] = ""
         t["selected"] = []
         t["analysed"] = False
         t["parts"] = len(trips.segments(t))
     if old:
-        carry_over(old, found)
+        carry_over(old, everything, bool(settings.get("people_dir")))
+        for t in split_parents.values():
+            _keep_title(max((o for o in old.get("split_parents", {}).values() if _overlap(o, t)),
+                            key=lambda o: _overlap(o, t), default=None), t)
 
     project = {
         "version": 1,
         "settings": settings,
         "title": settings.get("title") or "",
         "people": [],
-        "homes": homes,
         "notes": notes,
-        "photo_total": len(photos),
-        "timeline_used": from_timeline > 0,
-        "stats": stats,
         "trips": found,
         "splits": splits,
         "split_parents": split_parents,
         "manual_trips": manual,
+        "replaced": replaced,
         "places": places,
     }
     if old:
         for k in ("title", "people", "family", "cover_note", "cover_photo", "cover_map_view"):
             if old.get(k):
                 project[k] = old[k]
-    save_project(out_dir, project)
-    progress(100, "Done")
     return project
+
+
+def _unique_ids(manual):
+    """Older versions could give two added trips the same id."""
+    out, seen, used = [], set(), {m["id"] for m in manual}
+    for m in manual:
+        mid = _new_id(used) if m["id"] in seen else m["id"]
+        seen.add(mid)
+        used.add(mid)
+        out.append({**m, "id": mid})
+    return out
+
+
+def _new_id(used):
+    n = 1
+    while f"added{n}" in used:
+        n += 1
+    return f"added{n}"
+
+
+def _within(t, m):
+    return m["from"] <= t["start"][:10] and t["end"][:10] <= m["to"]
 
 
 def _apply_place(t, places):
@@ -166,11 +212,11 @@ def add_timeline(photos, settings, cache_dir, notes, progress=lambda pct, msg: N
 
     progress(38, "Reading your Google Timeline")
     for path in paths:
-        if not os.path.exists(path.strip().strip('"')):
+        if not os.path.exists(clean_path(path)):
             notes.append(f"Couldn't find the Google Timeline file “{path.strip()}”. Check the path, including the drive letter.")
     tl = timeline.load(paths, cache_dir)
     if not len(tl):
-        if any(os.path.exists(p.strip().strip('"')) for p in paths):
+        if any(os.path.exists(clean_path(p)) for p in paths):
             notes.append("No locations were found in the Google Timeline file. Check it's the exported Timeline.json "
                          "(or Records.json / Semantic Location History from Google Takeout).")
         return 0
@@ -205,23 +251,41 @@ def set_place(out_dir, trip_id, text):
 
 
 def add_trip(out_dir, cache_dir, day_from, day_to, place_text=""):
-    """Add a trip by dates, for one PhotoStory didn't find. Returns an error message or None."""
+    """Add a trip by dates, for one PhotoStory didn't find. It takes the place of any found trip within
+    those dates, keeping what the user did there; removing it brings them back.
+    Returns (whether it was added, a message or None)."""
+    if day_from > day_to:
+        return False, "The first day is after the last day."
     with LOCK:
         project = load_project(out_dir)
         photos = load_photos(project["settings"], cache_dir)
         t = trips.manual_trip(photos, day_from, day_to)
         if not t:
-            return "There are no photos between those dates."
-        n = 1 + sum(1 for m in project.get("manual_trips", []))
-        t.update(id=f"added{n}", manual=True, include=True, notes="", selected=[], analysed=False, parts=0)
+            return False, "There are no photos between those dates."
+        inside = [x for x in project["trips"] if _overlap(x, t)]
+        clash = next((x for x in inside if x.get("manual") or not _within(x, {"from": day_from, "to": day_to})), None)
+        if clash:
+            return False, (f"Those dates overlap “{clash['title']}” ({clash['start'][:10]} to {clash['end'][:10]}). "
+                           + ("Remove that trip first, or choose dates outside it." if clash.get("manual") else
+                              "Choose dates outside it, or dates that cover all of it to replace it."))
+        used = {x["id"] for x in project["trips"]} | {m["id"] for m in project.get("manual_trips", [])}
+        t.update(id=_new_id(used), manual=True, include=True, notes="", selected=[], analysed=False, parts=0)
         trips.name_places(t)
         project.setdefault("manual_trips", []).append({"id": t["id"], "from": day_from, "to": day_to})
-        project["trips"] = sorted([x for x in project["trips"] if not _overlap(x, t)] + [t], key=lambda x: x["start"])
+        if inside:
+            _inherit(inside, t)
+            project.setdefault("replaced", {})[t["id"]] = inside
+        gone = {x["id"] for x in inside}
+        project["trips"] = sorted([x for x in project["trips"] if x["id"] not in gone] + [t], key=lambda x: x["start"])
         save_project(out_dir, project)
+    said = []
+    if inside:
+        said.append(f"The new trip replaces {', '.join('“' + x['title'] + '”' for x in inside)}, which was within those "
+                    "dates. Remove the new trip to go back.")
     if place_text and not t["stops"]:
         if not set_place(out_dir, t["id"], place_text):
-            return f"Added the trip, but couldn't find the place “{place_text}”. Type it again under the trip."
-    return None
+            said.append(f"Added the trip, but couldn't find the place “{place_text}”. Type it again under the trip.")
+    return True, " ".join(said) or None
 
 
 def remove_added_trip(out_dir, trip_id):
@@ -229,6 +293,13 @@ def remove_added_trip(out_dir, trip_id):
         project = load_project(out_dir)
         project["manual_trips"] = [m for m in project.get("manual_trips", []) if m["id"] != trip_id]
         project["trips"] = [t for t in project["trips"] if t["id"] != trip_id]
+        back = [t for t in project.get("replaced", {}).pop(trip_id, [])
+                if not any(_overlap(t, x) for x in project["trips"])]
+        used = {t["id"] for t in project["trips"]}
+        for t in back:
+            if t["id"] in used:  # ids are given out afresh by each refresh
+                t["id"] += "-" + trip_id
+        project["trips"] = sorted(project["trips"] + back, key=lambda t: t["start"])
         save_project(out_dir, project)
 
 
@@ -248,36 +319,63 @@ def _resplit(t, splits):
     return parts
 
 
-EDIT_KEYS = ("title", "notes", "include", "selected", "events", "captions", "stars", "map_view", "edited",
-             "hidden_stops", "closeups_off", "closeup_names")
+EDIT_KEYS = ("notes", "include", "selected", "events", "captions", "stars", "map_view", "edited")
+PHOTO_KEYS = ("score", "people", "faces", "unsure", "boxes", "unopened")
 
 
-def carry_over(old, found):
-    """Keep what the user did last time (names, ticks, photos, highlights) for the same trips."""
-    olds = old.get("trips", [])
+def _keep_title(best, t):
+    """Keep a title the user typed. One made from place names is made again, as they may be better now."""
+    if best and trips.custom_title(best):
+        t["title"], t["title_edited"] = best["title"], True
+
+
+def _keep_scores(photos, t):
+    """Reuse photo scores so photos don't need looking at again."""
+    scored = {p["path"]: p for p in photos if "score" in p}
+    for p in t["photos"]:
+        if p["path"] in scored:
+            for k in PHOTO_KEYS:
+                if k in scored[p["path"]]:
+                    p[k] = scored[p["path"]][k]
+
+
+def _inherit(olds, t):
+    """Give a trip the work done on the trips it is made from: photos, captions, highlights, stories."""
+    t.update(selected=[s for o in olds for s in o.get("selected") or []],
+             events={k: v for o in olds for k, v in (o.get("events") or {}).items()},
+             captions={k: v for o in olds for k, v in (o.get("captions") or {}).items()},
+             stars=[s for o in olds for s in o.get("stars") or []],
+             notes="\n".join(o["notes"] for o in olds if o.get("notes")))
+    if len(olds) == 1:
+        _keep_title(olds[0], t)
+    trips.carry_map_choices(olds, t)
+    _keep_scores([p for o in olds for p in o["photos"]], t)
+
+
+def carry_over(old, found, want_faces=False):
+    """Keep what the user did last time (names, ticks, photos, highlights) for the same trips.
+    want_faces: there are reference photos, so a trip whose faces were never checked needs doing again."""
+    olds = old.get("trips", []) + [t for ts in old.get("replaced", {}).values() for t in ts]
     for t in found:
-        best = max(olds, key=lambda o: _overlap(o, t), default=None)
+        # Of two that cover it equally, prefer the one of the same kind (found, or added by the user).
+        best = max(olds, key=lambda o: (_overlap(o, t), bool(o.get("manual")) == bool(t.get("manual"))), default=None)
         if not best or not _overlap(best, t):
             continue
         paths = {p["path"] for p in t["photos"]}
-        if best.get("edited"):
-            for k in EDIT_KEYS:
-                if k in best:
-                    t[k] = best[k]
-        else:
-            t["include"] = best.get("include", True)
+        for k in EDIT_KEYS:
+            if k in best:
+                t[k] = best[k]
+        _keep_title(best, t)
+        trips.carry_map_choices([best], t)
         t["selected"] = [s for s in t.get("selected", []) if s in paths]
         t["events"] = {k: v for k, v in (t.get("events") or {}).items() if k in paths}
         t["captions"] = {k: v for k, v in (t.get("captions") or {}).items() if k in paths}
         t["stars"] = [s for s in t.get("stars", []) if s in paths]
-        # Reuse photo scores so photos don't need choosing again.
-        scored = {p["path"]: p for p in best.get("photos", []) if p.get("score", -1) >= 0}
-        for p in t["photos"]:
-            if p["path"] in scored:
-                for k in ("score", "people", "faces", "unsure", "boxes"):
-                    if k in scored[p["path"]]:
-                        p[k] = scored[p["path"]][k]
-        t["analysed"] = bool(best.get("analysed")) and paths <= {p["path"] for p in best.get("photos", [])}
+        _keep_scores(best.get("photos", []), t)
+        # Stories from before this was noted have people only if faces were checked.
+        t["faces_checked"] = best.get("faces_checked", bool(best.get("analysed") and old.get("people")))
+        t["analysed"] = (bool(best.get("analysed")) and paths <= {p["path"] for p in best.get("photos", [])}
+                         and (t["faces_checked"] or not want_faces))
 
 
 def split(out_dir, trip_id):
@@ -289,17 +387,18 @@ def split(out_dir, trip_id):
         parts = trips.split_trip(t)
         if not parts:
             return False
-        for p in parts:
+        for n, p in enumerate(parts):
             trips.name_places(p)
             paths = {ph["path"] for ph in p["photos"]}
-            p.update(include=t.get("include", True), notes="", analysed=t.get("analysed", False), edited=True,
+            # The story goes with the first part, where it can be seen and shared out.
+            p.update(include=t.get("include", True), notes=(t.get("notes") or "") if n == 0 else "",
+                     faces_checked=t.get("faces_checked", bool(project.get("people"))), analysed=t.get("analysed", False), edited=True,
                      selected=[s for s in t.get("selected", []) if s in paths],
                      events={k: v for k, v in (t.get("events") or {}).items() if k in paths},
                      captions={k: v for k, v in (t.get("captions") or {}).items() if k in paths},
                      stars=[s for s in t.get("stars", []) if s in paths],
-                     hidden_stops=list(t.get("hidden_stops") or []), closeups_off=list(t.get("closeups_off") or []),
-                     closeup_names=dict(t.get("closeup_names") or {}),
                      parts=len(trips.segments(p)))
+            trips.carry_map_choices([t], p)
         project.setdefault("split_parents", {})[trip_id] = t
         project.setdefault("splits", []).append([t["start"], t["end"]])
         project["trips"][idx:idx + 1] = parts
@@ -311,29 +410,23 @@ def merge(out_dir, parent_id):
     """Undo a split: put the whole trip back."""
     with LOCK:
         project = load_project(out_dir)
-        parent = project.get("split_parents", {}).pop(parent_id, None)
-        if parent is None:
-            return False
-        idx = [i for i, t in enumerate(project["trips"]) if t.get("parent") == parent_id]
+        parent = project.get("split_parents", {}).get(parent_id)
+        children = [t for t in project["trips"] if t.get("parent") == parent_id]
+        others = [t for t in project["trips"] if t.get("parent") != parent_id]
+        if parent is None or not children or any(_overlap(t, parent) for t in others):
+            return False  # e.g. a trip the user added has taken the place of one of the parts
         # Keep the work done on the parts: chosen photos, highlights, notes and photo scores.
-        children = [project["trips"][i] for i in idx]
-        scored = {p["path"]: p for c in children for p in c["photos"] if p.get("score", -1) >= 0}
-        for p in parent["photos"]:
-            for k in ("score", "people", "faces", "unsure", "boxes"):
-                if p["path"] in scored and k in scored[p["path"]]:
-                    p[k] = scored[p["path"]][k]
+        title = parent.get("title")
+        _inherit(children, parent)
+        if title:
+            parent["title"] = title
         parent.update(include=any(c.get("include", True) for c in children),
-                      analysed=all(c.get("analysed") for c in children), edited=True,
-                      selected=[s for c in children for s in c.get("selected", [])],
-                      events={k: v for c in children for k, v in (c.get("events") or {}).items()},
-                      captions={k: v for c in children for k, v in (c.get("captions") or {}).items()},
-                      stars=[s for c in children for s in c.get("stars", [])],
-                      hidden_stops=sorted({k for c in children for k in c.get("hidden_stops") or []}),
-                      closeups_off=sorted({k for c in children for k in c.get("closeups_off") or []}),
-                      closeup_names={k: v for c in children for k, v in (c.get("closeup_names") or {}).items()},
-                      notes="\n".join(c["notes"] for c in children if c.get("notes")))
-        project["trips"][idx[0]:idx[-1] + 1] = [parent]
-        project["splits"] = [s for s in project.get("splits", []) if s != [parent["start"], parent["end"]]]
+                      analysed=all(c.get("analysed") for c in children),
+                      faces_checked=all(c.get("faces_checked") for c in children), edited=True)
+        del project["split_parents"][parent_id]
+        project["trips"] = sorted(others + [parent], key=lambda t: t["start"])
+        # By overlap, since the trip may have grown since it was split.
+        project["splits"] = [s for s in project.get("splits", []) if not _overlap({"start": s[0], "end": s[1]}, parent)]
         save_project(out_dir, project)
         return True
 
@@ -354,6 +447,22 @@ def month_summary(photos, homes, found, min_km):
     return sorted(months.values(), key=lambda m: m["month"], reverse=True)
 
 
+UNOPENED = "photos couldn't be opened to look at them"
+
+
+def _note_problems(project, matcher):
+    """Bring the project's notes about reference photos and photos that couldn't be opened up to date."""
+    notes = [n for n in project.get("notes", []) if UNOPENED not in n]
+    if matcher:
+        about = ("No face found in reference photo", "No usable reference photos", "Couldn't open reference photo")
+        notes = [n for n in notes if not n.startswith(about)] + matcher.reference_problems
+    unopened = sum(1 for t in project["trips"] for p in t["photos"] if p.get("unopened"))
+    if unopened:
+        notes.append(f"{unopened} {UNOPENED}. If Dropbox keeps them online only, make the folder available offline, "
+                     "then click “Check faces again”.")
+    project["notes"] = notes
+
+
 def choose_photos(out_dir, progress=lambda pct, msg: None, cache_dir=None):
     """Score photos and pick a few for every ticked trip that hasn't been done yet."""
     project = load_project(out_dir)
@@ -368,7 +477,6 @@ def choose_photos(out_dir, progress=lambda pct, msg: None, cache_dir=None):
 
         matcher = FaceMatcher(settings["people_dir"])
         project["people"], project["family"] = sorted(matcher.main), sorted(matcher.family)
-        project["notes"] = [n for n in project.get("notes", []) if not n.startswith("No ")] + matcher.reference_problems
 
     store = Store(os.path.join(cache_dir, "photos.db"))
     for i, t in enumerate(todo):
@@ -376,21 +484,27 @@ def choose_photos(out_dir, progress=lambda pct, msg: None, cache_dir=None):
             pct = 5 + 93 * (i + done / max(total, 1)) / len(todo)
             progress(int(pct), f"Choosing photos for trip {i + 1} of {len(todo)}: {t['title']}")
 
+        # A suggestion made before there were reference photos is made again, unless the user changed it.
+        count = max(1, int(number(settings.get("photos_per_trip"), 4)))
+        before = list(t.get("selected") or [])
+        redo = bool(before and matcher and not t.get("faces_checked") and not t.get("stars") and not t.get("captions")
+                    and before == select.best(t, count))
         select.analyse_trip(t, matcher, store, trip_progress)
-        if not t.get("selected"):
-            select.pick(t, int(settings.get("photos_per_trip", 4)))
-        t["analysed"] = True
+        if redo or not before:
+            select.pick(t, count)
+        t["analysed"], t["faces_checked"] = True, matcher is not None
         # Save as we go: the user may be editing other trips at the same time.
         with LOCK:
             latest = load_project(out_dir) or project
             for lt in latest["trips"]:
                 if lt["id"] == t["id"]:
-                    lt["photos"], lt["analysed"] = t["photos"], True
-                    if not lt.get("selected"):
+                    lt["photos"], lt["analysed"], lt["faces_checked"] = t["photos"], True, t["faces_checked"]
+                    if (lt.get("selected") or []) == before:
                         lt["selected"] = t["selected"]
-            latest["people"], latest["notes"] = project["people"], project.get("notes", [])
-            latest["family"] = project.get("family", [])
+            latest["people"], latest["family"] = project["people"], project.get("family", [])
+            _note_problems(latest, matcher)
             save_project(out_dir, latest)
+    store.close()
     progress(100, "Done")
     return load_project(out_dir)
 
@@ -423,14 +537,20 @@ def recheck_faces(out_dir, cache_dir):
     from .faces import FaceMatcher
 
     store = Store(os.path.join(cache_dir, "photos.db"))
+    matcher = FaceMatcher(load_project(out_dir)["settings"]["people_dir"])
+    # Opening photos can be slow, so do it before taking the lock.
+    for t in load_project(out_dir)["trips"]:
+        if t.get("analysed"):
+            select.relook(t, matcher, store)
     with LOCK:
         project = load_project(out_dir)
-        matcher = FaceMatcher(project["settings"]["people_dir"])
         project["people"], project["family"] = sorted(matcher.main), sorted(matcher.family)
         for t in project["trips"]:
             if t.get("analysed"):
                 select.rescore(t, matcher, store)
+        _note_problems(project, matcher)
         save_project(out_dir, project)
+    store.close()
 
 
 def write_stories(out_dir, trip_ids, overwrite, progress=lambda pct, msg: None):
@@ -439,6 +559,7 @@ def write_stories(out_dir, trip_ids, overwrite, progress=lambda pct, msg: None):
 
     project = load_project(out_dir)
     todo = [t for t in project["trips"] if t["id"] in trip_ids]
+    before = {t["id"]: (t.get("notes") or "").strip() for t in todo}
     for i, t in enumerate(todo):
         def step(done, total, i=i, t=t):
             progress(int(100 * (i + done / max(total, 1)) / len(todo)), f"Looking up places for {t['title']}")
@@ -452,7 +573,9 @@ def write_stories(out_dir, trip_ids, overwrite, progress=lambda pct, msg: None):
                     for k, v in t.get("captions", {}).items():
                         caps.setdefault(k, v)
                     lt.setdefault("closeup_names", {}).update(t.get("closeup_names") or {})
-                    if overwrite or not (lt.get("notes") or "").strip():
+                    now = (lt.get("notes") or "").strip()
+                    # Never write over something typed since the button was pressed.
+                    if not now or (overwrite and now == before[t["id"]]):
                         lt["notes"] = text
                     lt["edited"] = True
             save_project(out_dir, latest)

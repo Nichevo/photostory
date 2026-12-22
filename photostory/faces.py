@@ -83,6 +83,9 @@ class FaceMatcher:
                 key = f"{path}|{st.st_size}|{int(st.st_mtime)}"
                 if key not in ref_cache:
                     faces = self.faces(path)
+                    if faces is None:  # e.g. not downloaded from Dropbox yet: look again next time
+                        self.reference_problems.append(f"Couldn't open reference photo {name}/{f}")
+                        continue
                     # A reference photo should show that person on their own, so use the biggest face.
                     ref_cache[key] = encode(max(faces, key=lambda x: x["area"])["feature"]) if faces else ""
                 if ref_cache[key]:
@@ -103,12 +106,13 @@ class FaceMatcher:
                 self.family.append(name)
 
     def faces(self, path):
-        """Detect faces; return [{"box", "area" (fraction of image), "score", "feature"}]."""
+        """Detect faces; return [{"box", "area" (fraction of image), "score", "feature"}].
+        None if the photo can't be opened, which isn't the same as having no faces."""
         cv2 = self.cv2
         try:
             img = open_upright(path, ANALYSE_SIDE)
         except Exception:
-            return []
+            return None
         bgr = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
         h, w = bgr.shape[:2]
         self.detector.setInputSize((w, h))
@@ -128,8 +132,11 @@ class FaceMatcher:
         return out
 
     def detect(self, path):
-        """Faces in a photo, in the form kept in the cache."""
-        return [{"box": f["box"], "area": round(f["area"], 5), "f": encode(f["feature"])} for f in self.faces(path)]
+        """Faces in a photo, in the form kept in the cache. None if it can't be opened."""
+        faces = self.faces(path)
+        if faces is None:
+            return None
+        return [{"box": f["box"], "area": round(f["area"], 5), "f": encode(f["feature"])} for f in faces]
 
     def identify(self, path, faces):
         """From cached faces: {"people": {name: face_area}, "unsure": [{"box", "name", "sim"}]}."""
